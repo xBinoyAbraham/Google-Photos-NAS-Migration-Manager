@@ -1,0 +1,429 @@
+
+cat > "$HOME/GooglePhotos-Work/Incoming/google_photos_monitor.sh" <<'MONITOR'
+#!/bin/bash
+
+# ============================================================
+# GOOGLE PHOTOS - UNIFIED LIVE MONITOR AND AUDIT
+# ============================================================
+
+set -u
+
+WORK="$HOME/GooglePhotos-Work"
+INCOMING="$WORK/Incoming"
+LOCAL_ROOT="$WORK/Extracted"
+NAS_ROOT="/Volumes/Photos/Family/Google Photos/Extracted"
+STATE="$WORK/state"
+LOG="$WORK/logs"
+
+MANIFEST="$STATE/takeout_expected.tsv"
+WATCH_LOG="$LOG/watcher.log"
+
+INTERVAL=60
+AUDIT_INTERVAL=300
+LAST_AUDIT=0
+AUDIT_STATUS="NOT RUN"
+LAST_REPORT="None"
+
+mkdir -p "$LOG"
+
+timestamp() {
+    date '+%Y-%m-%d %H:%M:%S'
+}
+
+file_count() {
+    local dir="$1"
+
+    if [ ! -d "$dir" ]; then
+        echo 0
+        return
+    fi
+
+    find "$dir" \
+        \( -name ".rsync-partial" \
+        -o -name ".transfer-in-progress" \
+        -o -name ".extraction-complete" \) -prune \
+        -o -type f -print 2>/dev/null | wc -l | tr -d ' '
+}
+
+folder_bytes() {
+    local dir="$1"
+
+    if [ ! -d "$dir" ]; then
+        echo 0
+        return
+    fi
+
+    find "$dir" \
+        \( -name ".rsync-partial" \
+        -o -name ".transfer-in-progress" \
+        -o -name ".extraction-complete" \) -prune \
+        -o -type f -exec stat -f '%z' {} + 2>/dev/null |
+        awk '{ total += $1 } END { printf "%.0f\n", total }'
+}
+
+format_bytes() {
+    awk -v bytes="${1:-0}" '
+    BEGIN {
+        if (bytes >= 1099511627776)
+            printf "%.2f TB", bytes/1099511627776
+        else if (bytes >= 1073741824)
+            printf "%.2f GB", bytes/1073741824
+        else if (bytes >= 1048576)
+            printf "%.2f MB", bytes/1048576
+        else
+            printf "%.2f KB", bytes/1024
+    }'
+}
+
+format_duration() {
+    local seconds="${1:-0}"
+    printf '%02d:%02d:%02d' \
+        $((seconds / 3600)) \
+        $(((seconds % 3600) / 60)) \
+        $((seconds % 60))
+}
+
+detect_archive() {
+    local found
+
+    found=$(ps -axo command 2>/dev/null |
+        grep -E '[r]sync|[u]nzip' |
+        grep -oE 'takeout-[^ /"]+' |
+        head -1)
+
+    if [ -n "$found" ]; then
+        echo "$found"
+        return
+    fi
+
+    if [ -f "$WATCH_LOG" ]; then
+        found=$(grep -E 'STARTING|RESUMED|Candidate|Processing archive' \
+            "$WATCH_LOG" 2>/dev/null |
+            tail -1 |
+            grep -oE 'takeout-[^ /"]+' |
+            head -1)
+
+        if [ -n "$found" ]; then
+            echo "$found"
+            return
+        fi
+    fi
+
+    echo "No active archive detected"
+}
+
+# ------------------------------------------------------------
+# MANIFEST-BASED AUDIT
+# ------------------------------------------------------------
+
+run_audit() {
+    local report
+    local errors=0
+    local checked=0
+    local archive expected_bytes archive_base
+    local local_dir nas_dir zip_file
+    local local_files nas_files
+    local local_size nas_size
+    local marker
+    local suffix
+    local expected_found
+
+    report="$LOG/takeout_audit_$(date '+%Y%m%d_%H%M%S').txt"
+
+    {
+        echo "============================================================"
+        echo "GOOGLE PHOTOS - MANIFEST AUDIT"
+        echo "============================================================"
+        echo "Date: $(timestamp)"
+        echo "Manifest: $MANIFEST"
+        echo "Local extraction: $LOCAL_ROOT"
+        echo "NAS extraction: $NAS_ROOT"
+        echo
+
+        if [ ! -f "$MANIFEST" ]; then
+            echo "ERROR: Expected inventory manifest not found."
+            errors=$((errors + 1))
+        elif [ ! -d "$NAS_ROOT" ]; then
+            echo "ERROR: NAS destination is not mounted or accessible."
+            errors=$((errors + 1))
+        else
+            echo "Manifest and NAS destination are accessible."
+            echo
+
+            while IFS="$(printf '\t')" read -r first second third rest
+            do
+                archive="$first"
+
+                [ -z "$archive" ] && continue
+
+                case "$archive" in
+                    \#*) continue ;;
+                esac
+
+                case "$archive" in
+                    Archive|archive|ZIP|zip|Filename|filename) continue ;;
+                esac
+
+                archive_base="${archive##*/}"
+                archive_base="${archive_base%.zip}"
+
+                # Use the last numeric field as the expected ZIP size.
+                expected_bytes=$(printf '%s\t%s\t%s\t%s\n' \
+                    "$first" "$second" "$third" "$rest" |
+                    awk -F '\t' '
+                    {
+                        for (i=1; i<=NF; i++)
+                            if ($i ~ /^[0-9]+$/) value=$i
+                    }
+                    END { if (value != "") print value }
+                    ')
+
+                echo "------------------------------------------------------------"
+                echo "ARCHIVE: $archive_base"
+
+                checked=$((checked + 1))
+
+                # Locate the ZIP in Incoming or Downloads.
+                zip_file=""
+
+                for search_dir in "$INCOMING" "$HOME/Downloads"
+                do
+                    if [ -f "$search_dir/$archive_base.zip" ]; then
+                        zip_file="$search_dir/$archive_base.zip"
+                        break
+                    fi
+                done
+
+                if [ -n "$zip_file" ]; then
+                    echo "ZIP: FOUND - $zip_file"
+
+                    if [ -n "$expected_bytes" ]; then
+                        actual_bytes=$(stat -f '%z' "$zip_file" 2>/dev/null || echo 0)
+
+                        if [ "$actual_bytes" -eq "$expected_bytes" ]; then
+                            echo "ZIP SIZE: MATCH"
+                        else
+                            echo "ZIP SIZE: MISMATCH (expected $expected_bytes, found $actual_bytes)"
+                            errors=$((errors + 1))
+                        fi
+                    else
+                        echo "ZIP SIZE: No numeric expected size found in manifest row."
+                    fi
+                else
+                    echo "ZIP: NOT FOUND in Incoming or Downloads"
+                    errors=$((errors + 1))
+                fi
+
+                # Resolve extraction folder using full archive name,
+                # then its trailing three-digit archive number.
+                local_dir="$LOCAL_ROOT/$archive_base"
+                nas_dir="$NAS_ROOT/$archive_base"
+
+                suffix=$(printf '%s' "$archive_base" |
+                    sed -n 's/.*-\([0-9][0-9][0-9]\)$/\1/p')
+
+                if [ ! -d "$local_dir" ] && [ -n "$suffix" ] &&
+                   [ -d "$LOCAL_ROOT/$suffix" ]; then
+                    local_dir="$LOCAL_ROOT/$suffix"
+                fi
+
+                if [ ! -d "$nas_dir" ] && [ -n "$suffix" ] &&
+                   [ -d "$NAS_ROOT/$suffix" ]; then
+                    nas_dir="$NAS_ROOT/$suffix"
+                fi
+
+                if [ -d "$local_dir" ]; then
+                    local_files=$(file_count "$local_dir")
+                    local_size=$(folder_bytes "$local_dir")
+                    echo "LOCAL: FOUND - $local_files files - $(format_bytes "$local_size")"
+                else
+                    local_files=0
+                    local_size=0
+                    echo "LOCAL: EXTRACTION FOLDER NOT FOUND"
+                    errors=$((errors + 1))
+                fi
+
+                if [ -d "$nas_dir" ]; then
+                    nas_files=$(file_count "$nas_dir")
+                    nas_size=$(folder_bytes "$nas_dir")
+                    echo "NAS: FOUND - $nas_files files - $(format_bytes "$nas_size")"
+
+                    if [ "$local_files" -ne "$nas_files" ]; then
+                        echo "FILE COUNT: DIFFERENCE (local $local_files / NAS $nas_files)"
+                        errors=$((errors + 1))
+                    else
+                        echo "FILE COUNT: MATCH"
+                    fi
+
+                    if [ "$local_size" -ne "$nas_size" ]; then
+                        echo "TOTAL SIZE: DIFFERENCE (local $local_size / NAS $nas_size bytes)"
+                        errors=$((errors + 1))
+                    else
+                        echo "TOTAL SIZE: MATCH"
+                    fi
+
+                    marker="$nas_dir/.extraction-complete"
+
+                    if [ -f "$marker" ]; then
+                        echo "COMPLETION MARKER: PRESENT"
+                        echo "MARKER CONTENT:"
+                        cat "$marker"
+                    else
+                        echo "COMPLETION MARKER: NOT PRESENT"
+                        errors=$((errors + 1))
+                    fi
+                else
+                    echo "NAS: EXTRACTION FOLDER NOT FOUND"
+                    errors=$((errors + 1))
+                fi
+
+                echo
+            done < "$MANIFEST"
+        fi
+
+        echo "============================================================"
+        echo "AUDIT SUMMARY"
+        echo "============================================================"
+        echo "Archives checked: $checked"
+        echo "Audit errors / discrepancies: $errors"
+        echo
+        echo "IMPORTANT:"
+        echo "This audit compares ZIP sizes, file counts and total file sizes."
+        echo "It does not calculate SHA-256 checksums or test whether every"
+        echo "photo/video can be opened. A completion marker is not independent"
+        echo "proof of file integrity."
+        echo "============================================================"
+
+    } > "$report"
+
+    LAST_REPORT="$report"
+
+    if [ "$errors" -eq 0 ] && [ "$checked" -gt 0 ]; then
+        AUDIT_STATUS="PASSED - $checked archives checked"
+    else
+        AUDIT_STATUS="REVIEW REQUIRED - $errors discrepancies; $checked archives checked"
+    fi
+
+    {
+        echo "[$(timestamp)] $AUDIT_STATUS"
+        echo "Report: $report"
+    } >> "$LOG/monitor_audit_runner.log"
+
+    LAST_AUDIT=$(date +%s)
+}
+
+# ------------------------------------------------------------
+# LIVE MONITOR
+# ------------------------------------------------------------
+
+echo "Starting Google Photos unified monitor..."
+echo "Live refresh: every $INTERVAL seconds"
+echo "Manifest audit: every $AUDIT_INTERVAL seconds"
+echo "Press Ctrl+C to stop monitoring. Transfer watcher is unaffected."
+sleep 2
+
+while true
+do
+    NOW=$(date +%s)
+
+    if [ "$LAST_AUDIT" -eq 0 ] ||
+       [ $((NOW - LAST_AUDIT)) -ge "$AUDIT_INTERVAL" ]; then
+        run_audit
+    fi
+
+    clear
+
+    echo "============================================================"
+    echo " GOOGLE PHOTOS - UNIFIED LIVE MONITOR"
+    echo "============================================================"
+    echo "Updated: $(timestamp)"
+    echo
+
+    echo "PROCESS STATUS"
+    echo "------------------------------------------------------------"
+
+    ACTIVE_ARCHIVE=$(detect_archive)
+    echo "Detected archive: $ACTIVE_ARCHIVE"
+
+    if pgrep -f 'google_photos_nas_staging_watcher.sh' >/dev/null 2>&1; then
+        echo "Transfer watcher: RUNNING"
+    else
+        echo "Transfer watcher: NOT DETECTED"
+    fi
+
+    if pgrep -f '[r]sync' >/dev/null 2>&1; then
+        echo "Rsync process: RUNNING"
+    else
+        echo "Rsync process: NOT DETECTED"
+    fi
+
+    if pgrep -f '[u]nzip' >/dev/null 2>&1; then
+        echo "Unzip process: RUNNING"
+    else
+        echo "Unzip process: NOT DETECTED"
+    fi
+
+    echo
+    echo "STORAGE STATUS"
+    echo "------------------------------------------------------------"
+
+    LOCAL_FILES=$(file_count "$LOCAL_ROOT")
+    NAS_FILES=$(file_count "$NAS_ROOT")
+    LOCAL_BYTES=$(folder_bytes "$LOCAL_ROOT")
+    NAS_BYTES=$(folder_bytes "$NAS_ROOT")
+
+    echo "Local extracted files: $LOCAL_FILES"
+    echo "NAS extracted files:   $NAS_FILES"
+    echo "Local extracted size:  $(format_bytes "$LOCAL_BYTES")"
+    echo "NAS extracted size:    $(format_bytes "$NAS_BYTES")"
+
+    if [ "$LOCAL_FILES" -gt "$NAS_FILES" ]; then
+        echo "File count difference: $((LOCAL_FILES - NAS_FILES)) more files locally"
+    elif [ "$NAS_FILES" -gt "$LOCAL_FILES" ]; then
+        echo "File count difference: $((NAS_FILES - LOCAL_FILES)) more files on NAS"
+    else
+        echo "File count difference: NONE"
+    fi
+
+    if [ -d "/Volumes/Photos" ]; then
+        echo "NAS mount: AVAILABLE"
+        df -h "/Volumes/Photos" 2>/dev/null | tail -1
+    else
+        echo "NAS mount: NOT AVAILABLE"
+    fi
+
+    echo
+    echo "AUDIT STATUS"
+    echo "------------------------------------------------------------"
+    echo "Status: $AUDIT_STATUS"
+    echo "Last report: $LAST_REPORT"
+
+    if [ "$LAST_AUDIT" -gt 0 ]; then
+        NEXT_AUDIT=$((AUDIT_INTERVAL - (NOW - LAST_AUDIT)))
+        [ "$NEXT_AUDIT" -lt 0 ] && NEXT_AUDIT=0
+        echo "Next audit in: $(format_duration "$NEXT_AUDIT")"
+    fi
+
+    echo
+    echo "LATEST TRANSFER LOG"
+    echo "------------------------------------------------------------"
+
+    if [ -f "$WATCH_LOG" ]; then
+        tail -12 "$WATCH_LOG"
+    else
+        echo "Watcher log not found: $WATCH_LOG"
+    fi
+
+    echo
+    echo "============================================================"
+    echo "Refreshing in $INTERVAL seconds. Press Ctrl+C to stop."
+    echo "============================================================"
+
+    sleep "$INTERVAL"
+done
+MONITOR
+
+chmod +x "$HOME/GooglePhotos-Work/Incoming/google_photos_monitor.sh"
+
+bash -n "$HOME/GooglePhotos-Work/Incoming/google_photos_monitor.sh" \
+  && echo "SUCCESS: Monitor script syntax is valid."

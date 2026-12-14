@@ -1,0 +1,147 @@
+.dashboard {
+  max-width: 1500px;
+  margin: 0 auto;
+  padding: 24px;
+}
+
+.dashboard h1 {
+  margin: 0 0 24px;
+  font-size: 28px;
+}
+
+.dashboard h2 {
+  margin: 0 0 12px;
+  font-size: 18px;
+}
+
+.refresh-button {
+  margin-bottom: 16px;
+  padding: 8px 14px;
+  border: 1px solid #1f2937;
+  border-radius: 6px;
+  color: #ffffff;
+  background: #1f2937;
+  cursor: pointer;
+  font: inherit;
+}
+
+.refresh-button:hover:not(:disabled) {
+  background: #374151;
+}
+
+.refresh-button:disabled {
+  cursor: wait;
+  opacity: 0.65;
+}
+
+.top-summary {
+  display: flex;
+  gap: 12px;
+  margin-bottom: 16px;
+  padding: 12px 16px;
+  border: 1px solid #d8dee8;
+  border-radius: 10px;
+  background: #ffffff;
+  box-shadow: 0 2px 8px rgba(20, 30, 50, 0.06);
+}
+
+.top-summary div {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.top-summary span {
+  color: #667085;
+}
+
+.top-summary strong {
+  color: #1f2937;
+}
+
+.table-card {
+  margin-bottom: 24px;
+  padding: 18px;
+  border: 1px solid #d8dee8;
+  border-radius: 10px;
+  background: #ffffff;
+  box-shadow: 0 2px 8px rgba(20, 30, 50, 0.06);
+}
+
+.table-scroll {
+  overflow-x: auto;
+}
+
+.archive-scroll {
+  max-height: calc(100vh - 180px);
+  overflow: auto;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+
+th,
+td {
+  padding: 9px 10px;
+  border-bottom: 1px solid #e2e7ef;
+  text-align: left;
+  white-space: nowrap;
+}
+
+th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: #f5f7fa;
+  font-weight: 600;
+}
+
+tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.filename {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px;
+}
+
+.status {
+  display: inline-block;
+  min-width: 54px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  text-align: center;
+  font-weight: 600;
+}
+
+.status-yes {
+  color: #126b3a;
+  background: #daf3e3;
+}
+
+.status-no {
+  color: #9b1c1c;
+  background: #fde2e2;
+}
+
+.status-check {
+  color: #7a4b00;
+  background: #fff1cc;
+}
+
+.error {
+  margin-bottom: 16px;
+  padding: 12px;
+  border: 1px solid #d97777;
+  border-radius: 8px;
+  color: #8e2020;
+  background: #fff0f0;
+}
+
+.loading {
+  margin-bottom: 16px;
+  color: #536070;
+}

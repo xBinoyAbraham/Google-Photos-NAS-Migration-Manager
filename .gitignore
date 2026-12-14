@@ -1,0 +1,11 @@
+# Runtime state and logs
+logs/
+state/
+*.log
+
+# macOS
+.DS_Store
+
+# Temporary files
+*.tmp
+*.swp
